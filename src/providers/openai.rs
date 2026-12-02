@@ -348,6 +348,19 @@ impl OpenAIProvider {
                     (Some(OpenAIThinking { kind: "enabled" }), effort)
                 }
             }
+            // cua-agent: a reasoning model behind a plain chat-completions proxy takes
+            // `reasoning_effort` (OpenAI: minimal | low | medium | high); without it the model
+            // picks its own effort and a 300-token program costs a 2,500-token turn.
+            None if self.reasoning => {
+                let effort = match options.thinking_level.unwrap_or_default() {
+                    ThinkingLevel::Off => None,
+                    ThinkingLevel::Minimal => Some("minimal"),
+                    ThinkingLevel::Low => Some("low"),
+                    ThinkingLevel::Medium => Some("medium"),
+                    ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => Some("high"),
+                };
+                (None, effort)
+            }
             None => (None, None),
         };
 
@@ -374,7 +387,39 @@ impl OpenAIProvider {
         let mut value = serde_json::to_value(request)
             .map_err(|e| Error::api(format!("Failed to serialize OpenAI request: {e}")))?;
         self.apply_openrouter_routing_overrides(&mut value)?;
+        self.apply_prompt_cache_breakpoint(&mut value);
         Ok(value)
+    }
+
+    /// The model's `compat.promptCacheBreakpoint`, when set, goes as `prompt_cache_breakpoint` on the last
+    /// content part of the last system (or developer) message and of the last user message; a message whose content
+    /// is a string becomes one text part first. Nothing else in the request changes.
+    fn apply_prompt_cache_breakpoint(&self, request: &mut serde_json::Value) {
+        let Some(mark) = self.compat.as_ref().and_then(|compat| compat.prompt_cache_breakpoint.as_ref()) else {
+            return;
+        };
+        let Some(messages) = request.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
+            return;
+        };
+        for roles in [&["system", "developer"][..], &["user"][..]] {
+            let Some(message) = messages.iter_mut().rev().find(|m| {
+                m.get("role").and_then(serde_json::Value::as_str).is_some_and(|r| roles.contains(&r))
+            }) else {
+                continue;
+            };
+            let Some(obj) = message.as_object_mut() else { continue };
+            if let Some(text) = obj.get("content").and_then(serde_json::Value::as_str).map(str::to_owned) {
+                obj.insert("content".to_string(), serde_json::json!([{"type": "text", "text": text}]));
+            }
+            if let Some(last) = obj
+                .get_mut("content")
+                .and_then(serde_json::Value::as_array_mut)
+                .and_then(|parts| parts.last_mut())
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                last.insert("prompt_cache_breakpoint".to_string(), mark.clone());
+            }
+        }
     }
 
     fn apply_openrouter_routing_overrides(&self, request: &mut serde_json::Value) -> Result<()> {
@@ -424,10 +469,23 @@ impl OpenAIProvider {
             });
         }
 
-        // Convert conversation messages
+        // Convert conversation messages. A tool result's image rides a user message after it; with
+        // several tool calls in one turn every tool result goes first and the images after them, as
+        // Bedrock (through LiteLLM) refuses a tool_use whose result is not in the very next message.
+        let mut images = Vec::new();
         for message in context.messages.iter() {
-            messages.extend(convert_message_to_openai(message));
+            let tool = matches!(message, Message::ToolResult(_));
+            if !tool {
+                messages.append(&mut images);
+            }
+            for converted in convert_message_to_openai(message) {
+                match converted.role.as_ref() {
+                    "user" if tool => images.push(converted),
+                    _ => messages.push(converted),
+                }
+            }
         }
+        messages.append(&mut images);
 
         messages
     }
@@ -811,7 +869,7 @@ struct ToolCallState {
 /// that RPC/ACP clients actually receive from `StreamEvent`s, so the same
 /// completion must be applied there (for every provider), not only inside this
 /// provider's internal partial.
-pub(crate) fn complete_partial_json(input: &str) -> Option<serde_json::Value> {
+pub fn complete_partial_json(input: &str) -> Option<serde_json::Value> {
     let s = input.trim();
     if s.is_empty() {
         return None;
@@ -984,12 +1042,15 @@ where
 
         // Handle usage in final chunk
         if let Some(usage) = chunk.usage {
-            let cached = usage
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|details| details.cached_tokens)
+            let details = usage.prompt_tokens_details.as_ref();
+            let cached = details.and_then(|details| details.cached_tokens).unwrap_or(0);
+            // a route that counts its cache writes (Perplexity's names them twice) has them apart from `input`, as the
+            // Anthropic transport and openai_responses.rs do: `input + cache_read + cache_write` is the prompt
+            let written = details
+                .and_then(|details| details.cache_write_tokens.or(details.cache_creation_tokens))
                 .unwrap_or(0);
             self.partial.usage.cache_read = cached;
+            self.partial.usage.cache_write = written;
             // Anthropic convention (used across all transports): `usage.input`
             // EXCLUDES cache reads so that `input + cache_read` reconstructs the
             // full prompt. OpenAI-style APIs report `prompt_tokens` INCLUDING
@@ -999,7 +1060,7 @@ where
             // prefer it when present as a more robust source.
             self.partial.usage.input = usage
                 .prompt_cache_miss_tokens
-                .unwrap_or_else(|| usage.prompt_tokens.saturating_sub(cached));
+                .unwrap_or_else(|| usage.prompt_tokens.saturating_sub(cached).saturating_sub(written));
             self.partial.usage.output = usage.completion_tokens.unwrap_or(0);
             self.partial.usage.total_tokens = usage.total_tokens;
         }
@@ -1261,7 +1322,16 @@ where
 
                 "tool_calls" => StopReason::ToolUse,
 
-                "content_filter" | "error" => StopReason::Error,
+                // cua-agent: a refusal says so. With no words it read as a dropped stream and was
+                // asked again unchanged, which a safety filter answers the same way every time.
+                "content_filter" => {
+                    self.partial.error_message.get_or_insert_with(|| {
+                        "the provider refused the request (finish_reason content_filter)".to_string()
+                    });
+                    StopReason::Error
+                }
+
+                "error" => StopReason::Error,
 
                 _ => StopReason::Stop,
             };
@@ -1490,6 +1560,12 @@ struct OpenAIUsage {
 struct OpenAIPromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+    /// The cache write, under either of the names the pplx route gives it in one reply (two fields, not an alias,
+    /// which serde would refuse as a duplicate).
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1682,6 +1758,72 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::io::{Read, Write};
+
+    /// cua-agent: two tool calls in one turn, the first with an image: both tool results come
+    /// before the image's user message, so each tool_use has its result in the next message.
+    #[test]
+    fn tool_results_of_one_turn_come_before_their_images() {
+        let result = |id: &str, image: bool| {
+            let mut content = vec![ContentBlock::Text(TextContent::new(id))];
+            if image {
+                content.push(ContentBlock::Image(crate::model::ImageContent {
+                    data: "AAAA".to_string(),
+                    mime_type: "image/png".to_string(),
+                }));
+            }
+            Message::tool_result(crate::model::ToolResultMessage {
+                tool_call_id: id.to_string(),
+                tool_name: "picture".to_string(),
+                content,
+                details: None,
+                is_error: false,
+                timestamp: 0,
+            })
+        };
+        let user = Message::User(crate::model::UserMessage {
+            content: UserContent::Text("go on".to_string()),
+            timestamp: 0,
+        });
+        let context = Context {
+            messages: vec![result("a", true), result("b", false), user].into(),
+            ..Context::default()
+        };
+        let roles: Vec<(String, Option<String>)> =
+            OpenAIProvider::build_messages_with_role(&context, "system")
+                .iter()
+                .map(|m| (m.role.to_string(), m.tool_call_id.map(str::to_string)))
+                .collect();
+        let want = [("tool", Some("a")), ("tool", Some("b")), ("user", None), ("user", None)];
+        let want: Vec<(String, Option<String>)> = want
+            .iter()
+            .map(|(r, id)| ((*r).to_string(), id.map(str::to_string)))
+            .collect();
+        assert_eq!(roles, want);
+    }
+
+    /// cua-agent: LiteLLM's answer when Bedrock's or Claude's safety filter refuses (2026-11-14,
+    /// OSWorld 082): an empty delta, `content_filter`, zero usage. The stop is an error that names
+    /// the refusal, in words that `is_retryable_error` does not take for a dropped stream.
+    #[test]
+    fn a_content_filter_finish_is_an_error_that_names_the_refusal() {
+        let events = vec![
+            json!({ "choices": [{ "index": 0, "delta": { "content": "", "role": "assistant" } }] }),
+            json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "content_filter" }] }),
+            Value::String("[DONE]".to_string()),
+        ];
+        let out = collect_events(&events);
+        let done = out
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Done { reason, message } => Some((reason, message)),
+                _ => None,
+            })
+            .expect("done event");
+        assert_eq!(*done.0, StopReason::Error);
+        let said = done.1.error_message.as_deref().expect("words for the refusal");
+        assert!(said.contains("content_filter"), "{said}");
+        assert!(!crate::error::is_retryable_error(said, None, None), "{said}");
+    }
 
     /// #124: the partial-JSON completer gives snapshot clients live tool-call
     /// arguments. Each accumulated prefix must complete to a valid `Value` that
@@ -3525,6 +3667,27 @@ mod tests {
                 state.partial.usage.input + state.partial.usage.cache_read,
                 172_405
             );
+        }
+
+        /// A cache write is counted apart from `input`, so a request that wrote its whole
+        /// prefix is not told as a small one; the pplx route names it twice in one reply.
+        #[test]
+        fn cache_writes_are_counted_apart_from_input() {
+            let mut state = make_state();
+            let chunk = r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12401,"completion_tokens":0,"total_tokens":12401,"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0,"cache_write_tokens":12397,"cache_creation_tokens":12397}}}"#;
+            state.process_event(chunk).expect("process usage chunk");
+
+            assert_eq!(state.partial.usage.input, 4);
+            assert_eq!(state.partial.usage.cache_read, 0);
+            assert_eq!(state.partial.usage.cache_write, 12_397);
+
+            let mut state = make_state();
+            let chunk = r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12420,"completion_tokens":0,"total_tokens":12420,"prompt_tokens_details":{"cached_tokens":12397,"cache_creation_tokens":19}}}"#;
+            state.process_event(chunk).expect("process usage chunk");
+
+            assert_eq!(state.partial.usage.input, 4);
+            assert_eq!(state.partial.usage.cache_read, 12_397);
+            assert_eq!(state.partial.usage.cache_write, 19);
         }
 
         /// DeepSeek reports the cache-miss count directly; prefer it over

@@ -822,6 +822,11 @@ pub struct CompatConfig {
     /// per-model thinking formats; previously silently dropped on parse
     /// (gh #117).
     pub thinking_format: Option<String>,
+    /// The operator's route through Perplexity caches a prompt only up to its own marker,
+    /// `prompt_cache_breakpoint` on a content part, and ignores `cache_control`. A model whose compat names
+    /// `promptCacheBreakpoint` (e.g. `{"mode": "explicit"}`) has it sent on the last system message and the last user
+    /// message (openai.rs), or on a responses request's system item and last user text (openai_responses.rs).
+    pub prompt_cache_breakpoint: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -3103,6 +3108,10 @@ fn merge_compat(
                     .thinking_format
                     .clone()
                     .or_else(|| provider.thinking_format.clone()),
+                prompt_cache_breakpoint: model
+                    .prompt_cache_breakpoint
+                    .clone()
+                    .or_else(|| provider.prompt_cache_breakpoint.clone()),
             })
         }
     }

@@ -1164,16 +1164,21 @@ fn extract_json_candidate(output: &str) -> Option<Value> {
             }
         }
     }
-    // First balanced object/array region.
-    for open in ['{', '['] {
-        if let Some(start) = trimmed.find(open)
-            && let Some(candidate) = balanced_json_region(&trimmed[start..])
-            && let Ok(value) = serde_json::from_str::<Value>(candidate)
-        {
-            return Some(value);
+    // Last balanced object/array region: streamed output can accumulate
+    // tool-call argument JSON ahead of the final report, so the report is
+    // the last complete value, never the first.
+    let mut last = None;
+    let mut rest = trimmed;
+    while let Some(start) = rest.find(['{', '[']) {
+        let Some(candidate) = balanced_json_region(&rest[start..]) else {
+            break;
+        };
+        if let Ok(value) = serde_json::from_str::<Value>(candidate) {
+            last = Some(value);
         }
+        rest = &rest[start + candidate.len()..];
     }
-    None
+    last
 }
 
 /// The shortest prefix of `text` (which starts at `{` or `[`) that closes the
@@ -1372,10 +1377,13 @@ fn render_results(results: &[SubagentResult]) -> String {
                 || result.agent.clone(),
                 |step| format!("step {step}: {}", result.agent),
             );
-            let body = if result.output.trim().is_empty() {
-                result.error.as_deref().unwrap_or("(no output)")
-            } else {
-                result.output.trim()
+            // A validated report is the whole result: the raw stream also carries every
+            // tool call's arguments (a js-only child's code), which the parent must not read.
+            let report = result.data.as_ref().map(Value::to_string);
+            let body = match &report {
+                Some(report) => report.as_str(),
+                None if result.output.trim().is_empty() => result.error.as_deref().unwrap_or("(no output)"),
+                None => result.output.trim(),
             };
             format!("## {heading}\n{body}")
         })

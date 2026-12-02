@@ -470,6 +470,11 @@ fn combined_tool_effects(effects: &[ToolEffects]) -> Option<ToolEffects> {
     effects.iter().copied().reduce(ToolEffects::union)
 }
 
+/// creator-agent: a tool result asks for its turn to end when its details say `"end_turn": true`.
+fn ends_turn(details: Option<&serde_json::Value>) -> bool {
+    details.and_then(|d| d.get("end_turn")).and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 const fn tool_effect_barrier_reason(effects: ToolEffects) -> Option<&'static str> {
     if effects.parallel_safe() {
         return None;
@@ -2400,6 +2405,13 @@ impl Agent {
                     };
                     tool_results = outcome.tool_results;
                     steering_after_tools = outcome.steering_messages;
+                    // creator-agent: a batch whose every result succeeded and says `"end_turn": true`
+                    // in its details ends the turn there, with no request after it to close it.
+                    if !tool_results.is_empty()
+                        && tool_results.iter().all(|r| !r.is_error && ends_turn(r.details.as_ref()))
+                    {
+                        has_more_tool_calls = false;
+                    }
                 }
 
                 let tool_messages = tool_results

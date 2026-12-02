@@ -141,7 +141,7 @@ fn rules() -> &'static Vec<Rule> {
             Rule {
                 name: "generic-assignment",
                 regex: regex::Regex::new(
-                    r#"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*['"]?([A-Za-z0-9+/=_\-]{16,})['"]?"#,
+                    r#"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*['"]?(?P<value>[A-Za-z0-9+/=_\-]{16,})['"]?"#,
                 )
                 .expect("rule"),
                 label: "generic_secret",
@@ -165,7 +165,10 @@ pub struct Detection {
 pub fn scan(text: &str, extra_patterns: &[regex::Regex]) -> Vec<Detection> {
     let mut out = Vec::new();
     for rule in rules() {
-        for m in rule.regex.find_iter(text) {
+        for caps in rule.regex.captures_iter(text) {
+            let Some(m) = caps.name("value").or_else(|| caps.get(0)) else {
+                continue;
+            };
             out.push(Detection {
                 start: m.start(),
                 end: m.end(),
@@ -391,6 +394,17 @@ mod tests {
         assert!(err.to_string().contains("PI_SECRET_BLOCK"), "{err}");
         assert!(gate_outbound("clean text", SecretsMode::Block, &[]).is_ok());
         assert!(gate_outbound("sk-aaaaaaaaaaaaaaaaaaaaaaaa", SecretsMode::Off, &[]).is_ok());
+    }
+
+    #[test]
+    fn an_assignment_masks_its_value_alone() {
+        let text = "Email: a@b.c\nPassword: pass-0123456789abcdefXYZ\nthen sign in";
+        let hits = scan(text, &[]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&text[hits[0].start..hits[0].end], "pass-0123456789abcdefXYZ");
+        let url = "postgres://user:hunter2hunter2@db";
+        let hits = scan(url, &[]);
+        assert_eq!(&url[hits[0].start..hits[0].end], "postgres://user:hunter2hunter2@");
     }
 
     #[test]

@@ -306,6 +306,22 @@ impl Provider for OpenAIResponsesProvider {
         };
 
         let request_body = self.build_request(context, options);
+        // cua-agent: a model whose compat names `promptCacheBreakpoint` has the mark on the
+        // body the hook is offered and on the one sent (apply_responses_prompt_cache_breakpoint).
+        let marked_body = match self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.prompt_cache_breakpoint.as_ref())
+        {
+            Some(mark) => {
+                let mut body = serde_json::to_value(&request_body).map_err(|e| {
+                    Error::api(format!("Failed to serialize OpenAI Responses request: {e}"))
+                })?;
+                apply_responses_prompt_cache_breakpoint(&mut body, mark);
+                Some(body)
+            }
+            None => None,
+        };
 
         // before_provider_request rewrite hook (gh #167 / bd-1q31s): offer
         // the fully-built body to extensions, validate any rewrite, and fail
@@ -314,7 +330,10 @@ impl Provider for OpenAIResponsesProvider {
         // survive; auth headers are never part of the exchange.
         let mut rewritten_body: Option<serde_json::Value> = None;
         if let Some(hook) = &options.before_provider_request {
-            match serde_json::to_value(&request_body) {
+            match marked_body
+                .clone()
+                .map_or_else(|| serde_json::to_value(&request_body), Ok)
+            {
                 Ok(original) => {
                     let event = crate::provider::BeforeProviderRequestEvent {
                         provider: self.provider.clone(),
@@ -398,7 +417,7 @@ impl Provider for OpenAIResponsesProvider {
             &["authorization"],
         );
 
-        let request = match &rewritten_body {
+        let request = match rewritten_body.as_ref().or(marked_body.as_ref()) {
             Some(body) => request.json(body)?,
             None => request.json(&request_body)?,
         };
@@ -1162,7 +1181,15 @@ where
             | OpenAIResponsesChunk::ResponseDone { response }
             | OpenAIResponsesChunk::ResponseIncomplete { response } => {
                 self.ensure_started();
-                self.partial.usage.input = response.usage.input_tokens;
+                // cua-agent: the cache's reads and writes, as openai.rs reads them for chat
+                // completions: `input` is the rest, so the three add up to `input_tokens`.
+                let details = response.usage.input_tokens_details.as_ref();
+                let read = details.and_then(|d| d.cached_tokens).unwrap_or(0);
+                let written = details.and_then(|d| d.cache_write_tokens).unwrap_or(0);
+                self.partial.usage.cache_read = read;
+                self.partial.usage.cache_write = written;
+                self.partial.usage.input =
+                    response.usage.input_tokens.saturating_sub(read + written);
                 self.partial.usage.output = response.usage.output_tokens;
                 self.partial.usage.total_tokens = response
                     .usage
@@ -1442,6 +1469,13 @@ where
             } else if reason_lower.contains("tool") {
                 self.partial.stop_reason = StopReason::ToolUse;
             } else if reason_lower.contains("content_filter") || reason_lower.contains("error") {
+                // cua-agent: a refusal says so, in the words openai.rs gives one for chat
+                // completions; with none it reads as a dropped stream and is asked again unchanged.
+                if reason_lower.contains("content_filter") {
+                    self.partial.error_message.get_or_insert_with(|| {
+                        "the provider refused the request (incomplete: content_filter)".to_string()
+                    });
+                }
                 self.partial.stop_reason = StopReason::Error;
             }
         } else if self.partial_has_tool_call() {
@@ -1657,7 +1691,13 @@ fn build_openai_responses_input(
     // Some providers (e.g. OpenAI Codex) require `instructions` and reject system
     // messages in the input array.
 
+    // cua-agent: a function_call_output takes text alone, so a tool result's pictures go in a
+    // user message, as openai.rs sends them for chat completions, after the turn's last result.
+    let mut pictures = Vec::new();
     for message in context.messages.iter() {
+        if !matches!(message, Message::ToolResult(_)) {
+            input.append(&mut pictures);
+        }
         match message {
             Message::User(user) => input.push(convert_user_message_to_responses(&user.content)),
             Message::Custom(custom) => input.push(OpenAIResponsesInputItem::User {
@@ -1777,13 +1817,23 @@ fn build_openai_responses_input(
             }
             Message::ToolResult(result) => {
                 let mut out = String::new();
+                let mut images = Vec::new();
                 for (i, block) in result.content.iter().enumerate() {
                     if i > 0 {
                         out.push('\n');
                     }
-                    if let ContentBlock::Text(t) = block {
-                        out.push_str(&t.text);
+                    match block {
+                        ContentBlock::Text(t) => out.push_str(&t.text),
+                        ContentBlock::Image(img) => {
+                            images.push(OpenAIResponsesUserContentPart::InputImage {
+                                image_url: format!("data:{};base64,{}", img.mime_type, img.data),
+                            });
+                        }
+                        _ => {}
                     }
+                }
+                if !images.is_empty() && out.trim().is_empty() {
+                    out = "(see attached image)".to_string();
                 }
                 let (call_id, _) = split_responses_tool_call_id(&result.tool_call_id);
                 input.push(OpenAIResponsesInputItem::FunctionCallOutput {
@@ -1791,11 +1841,79 @@ fn build_openai_responses_input(
                     call_id: call_id.to_string(),
                     output: out,
                 });
+                if !images.is_empty() {
+                    let mut content = vec![OpenAIResponsesUserContentPart::InputText {
+                        text: "Attached image(s) from tool result:".to_string(),
+                    }];
+                    content.append(&mut images);
+                    pictures.push(OpenAIResponsesInputItem::User {
+                        role: "user",
+                        content,
+                    });
+                }
             }
         }
     }
+    input.append(&mut pictures);
 
     input
+}
+
+/// cua-agent: openai.rs's `apply_prompt_cache_breakpoint` for the Responses API, for a gateway
+/// that caches a prompt only up to its own mark (Perplexity: `prompt_cache_breakpoint` on an
+/// input_text part; `cache_control`, a top-level mark and no mark cached nothing, 2026-11-25).
+/// The system prompt goes as the input's first item, a system message whose one input_text part
+/// carries the mark, in place of `instructions`, so a fresh session with the same prompt reads it
+/// from the cache; the last user message's last input_text part carries it too, so each request
+/// reads the one before it. Where the input ends on a tool result's pictures that part is the
+/// "Attached image(s)" label before them, and the pictures go uncached until the next prompt:
+/// the route refuses the key on an image part (400 unknown_parameter, `input[9].content[1]`, run
+/// 120e3ebe8), so no picture carries it. A function_call_output takes no mark.
+fn apply_responses_prompt_cache_breakpoint(body: &mut serde_json::Value, mark: &serde_json::Value) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if !object.get("input").is_some_and(serde_json::Value::is_array) {
+        return;
+    }
+    let system = match object.remove("instructions") {
+        Some(serde_json::Value::String(text)) => Some(text),
+        Some(other) => {
+            object.insert("instructions".to_string(), other);
+            None
+        }
+        None => None,
+    };
+    let Some(input) = object
+        .get_mut("input")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    if let Some(text) = system {
+        input.insert(
+            0,
+            serde_json::json!({
+                "role": "system",
+                "content": [{"type": "input_text", "text": text, "prompt_cache_breakpoint": mark}],
+            }),
+        );
+    }
+    let is = |value: &serde_json::Value, key: &str, want: &str| {
+        value.get(key).and_then(serde_json::Value::as_str) == Some(want)
+    };
+    let parts = input
+        .iter_mut()
+        .rev()
+        .find(|item| is(item, "role", "user"))
+        .and_then(|item| item.get_mut("content"))
+        .and_then(serde_json::Value::as_array_mut);
+    let part = parts
+        .and_then(|parts| parts.iter_mut().rev().find(|p| is(p, "type", "input_text")))
+        .and_then(serde_json::Value::as_object_mut);
+    if let Some(part) = part {
+        part.insert("prompt_cache_breakpoint".to_string(), mark.clone());
+    }
 }
 
 /// Maximum item-id length OpenAI accepts on replayed input items.
@@ -2077,6 +2195,18 @@ struct OpenAIResponsesUsage {
     output_tokens: u64,
     #[serde(default)]
     total_tokens: Option<u64>,
+    #[serde(default)]
+    input_tokens_details: Option<OpenAIResponsesInputTokensDetails>,
+}
+
+/// cua-agent: `usage.input_tokens_details`: OpenAI's `cached_tokens`, and the
+/// `cache_write_tokens` Perplexity adds.
+#[derive(Debug, Deserialize)]
+struct OpenAIResponsesInputTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
 }
 
 impl OpenAIResponsesDonePayload {
@@ -2385,6 +2515,245 @@ mod tests {
             "encrypted_content": "gAAAAA-encrypted",
             "status": "completed"
         })
+    }
+
+    /// cua-agent: a turn's reasoning item, its tool call and the result, then the next prompt.
+    fn carried_turn(result: Message) -> Vec<Message> {
+        let user = |text: &str| {
+            Message::User(crate::model::UserMessage {
+                content: UserContent::Text(text.to_string()),
+                timestamp: 0,
+            })
+        };
+        vec![
+            user("first prompt"),
+            assistant_message_with_blocks(vec![
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: "Plan the echo.".to_string(),
+                    thinking_signature: Some(raw_reasoning_item().to_string()),
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "echo".to_string(),
+                    arguments: json!({ "text": "hi" }),
+                    thought_signature: Some("fc_1".to_string()),
+                }),
+            ]),
+            result,
+            user("second prompt"),
+        ]
+    }
+
+    /// cua-agent: a model whose compat names `promptCacheBreakpoint` is sent the system prompt as
+    /// the input's first item with the mark, and the mark on the last user message's text alone;
+    /// the turn's reasoning item goes back as it came. Without the compat the body is as before.
+    #[test]
+    fn a_marked_model_s_request_marks_the_system_prompt_and_the_last_user_text() {
+        let mark = json!({ "mode": "explicit" });
+        let sent = |compat: Option<CompatConfig>| {
+            let (base_url, rx) = spawn_test_server(200, "text/event-stream", &success_sse_body());
+            let provider = OpenAIResponsesProvider::new("gpt-test")
+                .with_base_url(base_url)
+                .with_compat(compat);
+            let context = Context::owned(
+                Some("the rules".to_string()),
+                carried_turn(tool_result_message("call_1", "ok")),
+                Vec::new(),
+            );
+            let options = StreamOptions {
+                api_key: Some("test-openai-key".to_string()),
+                ..Default::default()
+            };
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("runtime build");
+            runtime.block_on(async {
+                let mut stream = provider.stream(&context, &options).await.expect("stream");
+                while let Some(event) = stream.next().await {
+                    if matches!(event.expect("stream event"), StreamEvent::Done { .. }) {
+                        break;
+                    }
+                }
+            });
+            let captured = rx.recv_timeout(Duration::from_secs(2)).expect("request");
+            serde_json::from_str::<Value>(&captured.body).expect("json body")
+        };
+        let marked = sent(Some(CompatConfig {
+            prompt_cache_breakpoint: Some(mark.clone()),
+            ..CompatConfig::default()
+        }));
+        assert!(marked.get("instructions").is_none(), "{marked}");
+        let input = marked["input"].as_array().expect("input");
+        assert_eq!(
+            input[0],
+            json!({"role": "system", "content": [{"type": "input_text", "text": "the rules", "prompt_cache_breakpoint": mark}]})
+        );
+        assert_eq!(
+            input[1]["content"][0],
+            json!({"type": "input_text", "text": "first prompt"})
+        );
+        assert_eq!(input[2], raw_reasoning_item());
+        assert_eq!(input[4]["type"], "function_call_output");
+        assert!(input[4].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(
+            input[5]["content"][0],
+            json!({"type": "input_text", "text": "second prompt", "prompt_cache_breakpoint": mark})
+        );
+        let plain = sent(None);
+        assert_eq!(plain["instructions"], "the rules");
+        assert!(
+            !plain.to_string().contains("prompt_cache_breakpoint"),
+            "{plain}"
+        );
+        assert_eq!(plain["input"][1], raw_reasoning_item());
+    }
+
+    /// cua-agent: an input that ends on a tool result's pictures has the mark on the label before
+    /// them and on no picture: the route refuses the key on an image part (400, run 120e3ebe8).
+    #[test]
+    fn the_mark_goes_on_the_label_and_never_on_a_picture() {
+        let pictured = Message::ToolResult(std::sync::Arc::new(crate::model::ToolResultMessage {
+            tool_call_id: "call_1".to_string(),
+            tool_name: "picture".to_string(),
+            content: vec![ContentBlock::Image(crate::model::ImageContent {
+                data: "AAAA".to_string(),
+                mime_type: "image/png".to_string(),
+            })],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        }));
+        let mut messages = carried_turn(pictured);
+        messages.pop(); // the input ends on the picture: no prompt after it
+        let provider = OpenAIResponsesProvider::new("gpt-test");
+        let context = Context::owned(Some("the rules".to_string()), messages, Vec::new());
+        let mut value =
+            serde_json::to_value(provider.build_request(&context, &StreamOptions::default()))
+                .expect("serialize request");
+        let mark = json!({ "mode": "explicit" });
+        apply_responses_prompt_cache_breakpoint(&mut value, &mark);
+        let input = value["input"].as_array().expect("input");
+        let last = input.last().expect("last item");
+        assert_eq!(
+            last["content"][0],
+            json!({"type": "input_text", "text": "Attached image(s) from tool result:", "prompt_cache_breakpoint": mark})
+        );
+        assert_eq!(last["content"][1]["type"], "input_image");
+        for item in input {
+            for part in item["content"].as_array().into_iter().flatten() {
+                if part["type"] == "input_image" {
+                    assert!(part.get("prompt_cache_breakpoint").is_none(), "{part}");
+                }
+            }
+        }
+        assert_eq!(input[0]["content"][0]["prompt_cache_breakpoint"], mark);
+        assert_eq!(
+            value.to_string().matches("prompt_cache_breakpoint").count(),
+            2,
+            "{value}"
+        );
+    }
+
+    /// cua-agent: a tool result's picture goes in a user message after the turn's last result, as
+    /// openai.rs sends it for chat completions; the result itself is text.
+    #[test]
+    fn a_tool_result_s_picture_follows_the_turn_s_results_in_a_user_message() {
+        let pictured = Message::ToolResult(std::sync::Arc::new(crate::model::ToolResultMessage {
+            tool_call_id: "call_1".to_string(),
+            tool_name: "picture".to_string(),
+            content: vec![ContentBlock::Image(crate::model::ImageContent {
+                data: "AAAA".to_string(),
+                mime_type: "image/png".to_string(),
+            })],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        }));
+        let mut messages = carried_turn(pictured);
+        messages.insert(3, tool_result_message("call_2", "second"));
+        let provider = OpenAIResponsesProvider::new("gpt-test");
+        let context = Context::owned(None, messages, Vec::new());
+        let value =
+            serde_json::to_value(provider.build_request(&context, &StreamOptions::default()))
+                .expect("serialize request");
+        let input = value["input"].as_array().expect("input");
+        let kinds: Vec<String> = input
+            .iter()
+            .map(|item| {
+                item["type"]
+                    .as_str()
+                    .or_else(|| item["role"].as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user",
+                "reasoning",
+                "function_call",
+                "function_call_output",
+                "function_call_output",
+                "user",
+                "user"
+            ]
+        );
+        assert_eq!(input[3]["output"], "(see attached image)");
+        assert_eq!(
+            input[5]["content"],
+            json!([
+                {"type": "input_text", "text": "Attached image(s) from tool result:"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ])
+        );
+        assert_eq!(input[6]["content"][0]["text"], "second prompt");
+    }
+
+    /// cua-agent: the cache's reads and writes are read off `input_tokens_details`, and `input` is
+    /// the rest; a refusal ends in an error that names it.
+    #[test]
+    fn cache_reads_and_writes_are_told_and_a_refusal_names_itself() {
+        let done = |events: Vec<StreamEvent>| {
+            events
+                .into_iter()
+                .find_map(|event| match event {
+                    StreamEvent::Done { reason, message } => Some((reason, message)),
+                    _ => None,
+                })
+                .expect("done event")
+        };
+        let (_, message) = done(collect_events(&[json!({
+            "type": "response.completed",
+            "response": {
+                "incomplete_details": null,
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 7,
+                    "input_tokens_details": { "cached_tokens": 900, "cache_write_tokens": 60 }
+                }
+            }
+        })]));
+        let usage = (
+            message.usage.input,
+            message.usage.cache_read,
+            message.usage.cache_write,
+        );
+        assert_eq!(usage, (40, 900, 60));
+        let (reason, message) = done(collect_events(&[json!({
+            "type": "response.incomplete",
+            "response": {
+                "incomplete_details": { "reason": "content_filter" },
+                "usage": { "input_tokens": 10, "output_tokens": 0 }
+            }
+        })]));
+        assert_eq!(reason, StopReason::Error);
+        let said = message.error_message.expect("words for the refusal");
+        assert!(said.contains("content_filter"), "{said}");
+        assert!(
+            !crate::error::is_retryable_error(&said, None, None),
+            "{said}"
+        );
     }
 
     /// End-to-end round trip: a stream carrying reasoning + message +
