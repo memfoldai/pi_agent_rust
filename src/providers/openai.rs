@@ -1076,7 +1076,24 @@ where
         }
 
         // Process choices
-        if let Some(choice) = chunk.choices.into_iter().next() {
+        if let Some(mut choice) = chunk.choices.into_iter().next() {
+            // cua-agent: a route may stream its thinking as `delta.reasoning` (vLLM's name since it renamed
+            // `reasoning_content`); read here as the same thinking, so a consumer hears the model while it reasons
+            if choice
+                .delta
+                .reasoning_content
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                if let Some(reasoning) = choice.delta.reasoning.take().and_then(|value| {
+                    value
+                        .as_str()
+                        .filter(|piece| !piece.is_empty())
+                        .map(str::to_string)
+                }) {
+                    choice.delta.reasoning_content = Some(reasoning);
+                }
+            }
             if !self.started
                 && choice.finish_reason.is_none()
                 && choice.delta.content.is_none()
@@ -1166,7 +1183,9 @@ where
 
         // Handle text content
 
-        if let Some(content) = delta.content {
+        // cua-agent: an empty piece opens no text block, or the stream's first chunk (`"content": ""`) and the
+        // answer end as two blocks with the thinking between them
+        if let Some(content) = delta.content.filter(|piece| !piece.is_empty()) {
             // Update partial content
 
             let last_is_text = matches!(self.partial.content.last(), Some(ContentBlock::Text(_)));
@@ -1520,6 +1539,8 @@ struct OpenAIDelta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
     #[serde(default)]
     tool_calls: Option<Vec<OpenAIToolCallDelta>>,
 }
@@ -2492,6 +2513,56 @@ mod tests {
             matches!(out[0], StreamEvent::Start { .. }),
             "First event should be Start, got {:?}",
             out[0]
+        );
+    }
+
+    #[test]
+    fn test_stream_reads_thinking_sent_as_reasoning() {
+        let events = vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "" } }] }),
+            json!({ "choices": [{ "delta": { "reasoning": "so" } }] }),
+            json!({ "choices": [{ "delta": { "reasoning": " then", "reasoning_content": "" } }] }),
+            json!({ "choices": [{ "delta": { "reasoning": { "effort": "low" } } }] }),
+            json!({ "choices": [{ "delta": { "reasoning": "unread", "reasoning_content": "!" } }] }),
+            json!({ "choices": [{ "delta": { "content": "yes" } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            Value::String("[DONE]".to_string()),
+        ];
+
+        let out = collect_events(&events);
+
+        let thought: Vec<&str> = out
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thought, ["so", " then", "!"]);
+        let Some(StreamEvent::Done { message, .. }) = out.last() else {
+            panic!("the stream ends in Done, got {:?}", out.last());
+        };
+        let thinking: String = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Thinking(t) => Some(t.thinking.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "so then!");
+        let texts: Vec<&str> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["yes"],
+            "the first chunk's empty piece is no block of its own"
         );
     }
 
