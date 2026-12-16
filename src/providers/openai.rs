@@ -25,8 +25,8 @@ use crate::provider::{Context, Provider, StreamOptions, ToolDef};
 use crate::provider_metadata::canonical_provider_id;
 use crate::sse::SseStream;
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::{self, Stream};
+use futures::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -766,6 +766,12 @@ impl Provider for OpenAIProvider {
                             // OpenAI sends "[DONE]" as final message
                             if msg.data == "[DONE]" {
                                 state.done = true;
+                                // The body's end follows [DONE] in the same burst: read what has
+                                // already arrived, never waiting, so a body that ended cleanly
+                                // returns its connection to the pool for the next request.
+                                while let Some(Some(Ok(_))) =
+                                    state.event_source.next().now_or_never()
+                                {}
                                 let reason = state.partial.stop_reason;
                                 let message = std::mem::take(&mut state.partial);
                                 return Some((Ok(StreamEvent::Done { reason, message }), state));

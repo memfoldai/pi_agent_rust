@@ -456,6 +456,14 @@ impl<'a> RequestBuilder<'a> {
             body,
             timeout,
         } = self;
+        // A request that names its body's coding as gzip is sent gzipped (RFC 9110 §8.4).
+        let body = if header_value(&headers, "content-encoding")
+            .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("gzip"))
+        {
+            gzipped(&body)?
+        } else {
+            body
+        };
 
         if let Some(recorder) = client.vcr() {
             let recorded_request = build_recorded_request(method, &url, &headers, &body);
@@ -991,6 +999,13 @@ fn validate_request_header(name: &str, value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn gzipped(body: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body)?;
+    Ok(encoder.finish()?)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
