@@ -261,6 +261,13 @@ fn connection_origin(parsed: &ParsedUrl) -> String {
     format!("{scheme}://{}:{}", parsed.host, parsed.port)
 }
 
+/// Drop every kept connection: a caller that saw a request stall stops the next ones from reusing its path.
+pub fn forget_kept_connections() {
+    if let Ok(mut idle) = IDLE_CONNECTIONS.lock() {
+        idle.clear();
+    }
+}
+
 fn take_idle_connection(origin: &str) -> Option<Transport> {
     let mut idle = IDLE_CONNECTIONS.lock().ok()?;
     idle.retain(|connection| connection.since.elapsed() < MAX_IDLE_AGE);
@@ -603,7 +610,15 @@ async fn send_parts(
     let origin = connection_origin(&parsed);
     let request_bytes = build_request_bytes(method, &parsed, &client.user_agent, headers, body);
 
-    let (transport, head) = if let Some(done) = exchange_on_kept(&origin, &request_bytes, body).await {
+    // A request that closes its connection (RFC 9112 section 9.6) goes on a new one, never on a kept one.
+    let closes = header_value(headers, "connection")
+        .is_some_and(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")));
+    let kept = if closes {
+        None
+    } else {
+        exchange_on_kept(&origin, &request_bytes, body).await
+    };
+    let (transport, head) = if let Some(done) = kept {
         done
     } else {
         let mut fresh = connect_transport(&parsed, client).await?;
